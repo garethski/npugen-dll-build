@@ -1,0 +1,81 @@
+name: Build runtime (HelixSR Scaler + NPUGen)
+
+on:
+  push:
+    branches: [ main ]
+    paths: [ 'runtime/scaler/**', '.github/workflows/runtime.yml' ]
+  workflow_dispatch:
+
+env:
+  SCALER_REPO: lonewolf0622/HelixSR-Scaler
+  SCALER_COMMIT: c022c8d024c8177d3799ba1bb51dabcf0100d854   # HelixSR Scaler 2.3.1 (what HelixSR installs on the Claw)
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: npugen }
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SCALER_REPO }}
+          ref: ${{ env.SCALER_COMMIT }}
+          submodules: true
+          path: scaler
+      - name: Add our code
+        shell: pwsh
+        run: |
+          Copy-Item -Recurse -Force npugen\runtime\scaler\overlay\* scaler\
+          Remove-Item -Force scaler\.keep -ErrorAction SilentlyContinue
+          $patch = "npugen\runtime\scaler\npugen.patch"
+          if ((Test-Path $patch) -and ((Get-Item $patch).Length -gt 0)) {
+            git -C scaler apply --whitespace=nowarn --verbose (Resolve-Path $patch)
+            if ($LASTEXITCODE -ne 0) { Write-Error "npugen.patch does not apply to HelixSR Scaler at $env:SCALER_COMMIT"; exit 1 }
+          }
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build
+        working-directory: scaler
+        run: msbuild /m /p:Configuration=Release . /verbosity:minimal "/flp:errorsonly;logfile=build-errors.log"
+      - name: Show build errors
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path scaler\build-errors.log) {
+            Get-Content scaler\build-errors.log | Select-Object -Unique -First 60 | ForEach-Object {
+              $line = $_ -replace '\s*\[[^\]]*\.vcxproj\]\s*$', ''
+              Write-Output ("::error::" + $line)
+            }
+          }
+      - name: Package
+        shell: pwsh
+        run: |
+          $out = "package\NPUGen-HelixSR-Scaler"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item -Recurse "scaler\x64\Release\a\*" $out
+          Remove-Item -Force "$out\!! EXTRACT ALL FILES TO GAME FOLDER !!" -ErrorAction SilentlyContinue
+          Copy-Item scaler\LICENSE "$out\Licenses\OptiScaler_LICENSE.txt" -ErrorAction SilentlyContinue
+          Get-ChildItem -Recurse $out | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 300
+      - name: Small copy of the one changed file (dxgi.dll) on the builds branch
+        shell: pwsh
+        run: |
+          Get-ChildItem "scaler\x64\Release\a" | Select-Object Name, Length | Format-Table -AutoSize | Out-String -Width 200
+          $dll = Get-ChildItem "scaler\x64\Release\a" -Filter *.dll | Where-Object { $_.Name -match '^(dxgi|OptiScaler)\.dll$' } | Select-Object -First 1
+          if (-not $dll) { Write-Error "no dxgi.dll / OptiScaler.dll in the build output"; exit 1 }
+          New-Item -ItemType Directory -Force drop | Out-Null
+          Copy-Item $dll.FullName drop\dxgi.dll
+          $sha = "${{ github.sha }}".Substring(0, 7)
+          "NPUGen build of HelixSR Scaler at $env:SCALER_COMMIT, NPUGen $sha" | Out-File -Encoding ascii drop\build.txt
+          Compress-Archive -Path drop\dxgi.dll, drop\build.txt -DestinationPath npugen_dxgi.zip -CompressionLevel Optimal
+          Get-Item npugen_dxgi.zip | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+          cd npugen
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git fetch origin builds 2>$null
+          git switch --orphan builds-new
+          Copy-Item ..\npugen_dxgi.zip .
+          git add npugen_dxgi.zip
+          git commit -m "Runtime build $sha (HelixSR Scaler $env:SCALER_COMMIT)"
+          git push -f origin builds-new:builds

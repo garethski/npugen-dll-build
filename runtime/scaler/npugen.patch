@@ -1,0 +1,119 @@
+diff --git a/OptiScaler/OptiScaler.vcxproj b/OptiScaler/OptiScaler.vcxproj
+index dcaf4b1c0..cf979c583 100644
+--- a/OptiScaler/OptiScaler.vcxproj
++++ b/OptiScaler/OptiScaler.vcxproj
+@@ -562,6 +562,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
+     <ClInclude Include="Util.h" />
+     <ClInclude Include="version_check.h" />
+     <ClInclude Include="helixsr\HelixSR.h" />
++    <ClInclude Include="npugen\NpuGenGpuTest.h" />
++    <ClInclude Include="npugen\NpuGenFG.h" />
+     <ClInclude Include="helixsr\HelixSRInternal.h" />
+     <ClInclude Include="helixsr\HelixSRNames.h" />
+     <ClInclude Include="upscalers\xess\XeSSFeature_Dx11.h" />
+@@ -851,6 +853,8 @@ copy NUL "$(SolutionDir)x64\Release\a\!! EXTRACT ALL FILES TO GAME FOLDER !!" /Y
+     <ClCompile Include="Util.cpp" />
+     <ClCompile Include="version_check.cpp" />
+     <ClCompile Include="helixsr\HelixSR.cpp" />
++    <ClCompile Include="npugen\NpuGenGpuTest.cpp" />
++    <ClCompile Include="npugen\NpuGenFG.cpp" />
+     <ClCompile Include="helixsr\HelixSRHud.cpp" />
+     <ClCompile Include="helixsr\HelixSRFsrDll.cpp" />
+     <ClCompile Include="inputs\XeSS_Debug.cpp" />
+diff --git a/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp b/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp
+index f9278e044..b5b43cec0 100644
+--- a/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp
++++ b/OptiScaler/framegen/ffx/FSRFG_Dx12.cpp
+@@ -1,6 +1,7 @@
+ #include "pch.h"
+ 
+ #include "FSRFG_Dx12.h"
++#include <npugen/NpuGenFG.h>
+ 
+ #include <State.h>
+ #include <Util.h>
+@@ -620,6 +621,41 @@ bool FSRFG_Dx12::Dispatch()
+ 
+         dfgPrepare.viewSpaceToMetersFactor = _meterFactor[fIndex];
+ 
++        // NPUGen: keep a 1/4-size copy of this frame's motion and depth for drawing our own in-between frame
++        if (NpuGen::FG::Mode() > 0)
++        {
++            // one lock at a time (both live under the same per-frame mutex)
++            ID3D12Resource* npVelRes = nullptr;
++            ID3D12Resource* npDepRes = nullptr;
++            D3D12_RESOURCE_STATES npVelState = D3D12_RESOURCE_STATE_COMMON, npDepState = D3D12_RESOURCE_STATE_COMMON;
++            {
++                auto r = GetResource(FG_ResourceType::Velocity, fIndex);
++                if (r)
++                {
++                    npVelRes = r->GetResource();
++                    npVelState = r->state;
++                }
++            }
++            {
++                auto r = GetResource(FG_ResourceType::Depth, fIndex);
++                if (r)
++                {
++                    npDepRes = r->GetResource();
++                    npDepState = r->state;
++                }
++            }
++            if (npVelRes && npDepRes)
++            {
++                const bool npDispMV = _constants.flags[FG_Flags::DisplayResolutionMVs] &&
++                                      !(State::Instance().gameQuirks & GameQuirk::ForceFGRenderSizeMVs);
++                NpuGen::FG::Prepare(_fgCommandList[fIndex], npVelRes, npVelState, npDepRes,
++                                    npDepState, dfgPrepare.renderSize.width, dfgPrepare.renderSize.height,
++                                    _constants.displayWidth, _constants.displayHeight, _mvScaleX[fIndex],
++                                    _mvScaleY[fIndex], npDispMV, _constants.flags[FG_Flags::InvertedDepth],
++                                    willDispatchFrame);
++            }
++        }
++
+         retCode = FfxApiProxy::D3D12_Dispatch(&_fgContext, &dfgPrepare.header);
+         LOG_DEBUG("D3D12_Dispatch result: {0}, frame: {1}, fIndex: {2}, commandList: {3:X}", retCode, willDispatchFrame,
+                   fIndex, (size_t) dfgPrepare.commandList);
+@@ -1040,6 +1076,18 @@ ffxReturnCode_t FSRFG_Dx12::DispatchCallback(ffxDispatchDescFrameGeneration* par
+ 
+     callbackLock.unlock();
+ 
++    // NPUGen: draw the in-between frame ourselves when switched on (npugen_fg.txt next to the game's exe)
++    if (params->numGeneratedFrames > 0 && cmdList != nullptr && NpuGen::FG::Mode() > 0 &&
++        NpuGen::FG::Generate(cmdList, (ID3D12Resource*) params->presentColor.resource,
++                             GetD3D12State((FfxApiResourceState) params->presentColor.state),
++                             (ID3D12Resource*) params->outputs[0].resource,
++                             GetD3D12State((FfxApiResourceState) params->outputs[0].state), params->frameID,
++                             _gameCommandQueue))
++    {
++        _lastFrameId = params->frameID;
++        return FFX_API_RETURN_OK;
++    }
++
+     auto dispatchResult = FfxApiProxy::D3D12_Dispatch(&_fgContext, &params->header);
+     LOG_DEBUG("D3D12_Dispatch result: {}, fIndex: {}", (UINT) dispatchResult, fIndex);
+ 
+diff --git a/OptiScaler/wrapped/wrapped_swapchain.cpp b/OptiScaler/wrapped/wrapped_swapchain.cpp
+index dc700366b..3e5c3d69a 100644
+--- a/OptiScaler/wrapped/wrapped_swapchain.cpp
++++ b/OptiScaler/wrapped/wrapped_swapchain.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <d3d11.h>
+ #include <d3d12.h>
++#include <npugen/NpuGenGpuTest.h>
+ #include <misc/IdentifyGpu.h>
+ #include <low_latency/input/input_common.h>
+ #include <inputs/FG/XeFG_Inputs_Dx12.h>
+@@ -373,6 +374,11 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT
+ 
+     InputCommon::update();
+ 
++    // NPUGen: in-game GPU timing test (does nothing unless npugen_gpu_test.txt is next to the game exe)
++    if (willPresent && !isD3D11 && cq != nullptr && device12 != nullptr)
++        NpuGen::GpuTestOnPresent(device12, cq, State::Instance().currentSwapchainDesc.BufferDesc.Width,
++                                 State::Instance().currentSwapchainDesc.BufferDesc.Height);
++
+     // Upscaler GPU time computation
+     if (willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
+     {
