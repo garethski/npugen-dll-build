@@ -16,7 +16,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 
 namespace NpuGen::FG
 {
@@ -690,105 +689,6 @@ bool NpuAlive()
     return h->status == 1 && GetTickCount64() - h->heartbeatMs < 2000;
 }
 
-// Mode 4 without holding up the game (2 Dec, second build). The first build made the game's queue wait for the NPU's
-// answer, which held up the game's next frame too (63 ms a real frame instead of 25). Now the wait goes on whichever
-// queue actually runs FSR's command list with our drawing in it, right before that list: with FSR's async frame gen
-// (AllowAsync = true) that is FSR's own queue, so the game keeps rendering while the NPU works and only the in-between
-// frame waits. We find that queue by watching ExecuteCommandLists (one pointer swapped in the queues' shared table).
-using PfnExec = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
-struct Hooked
-{
-    void** table;
-    PfnExec orig;
-};
-std::mutex g_hookM;
-std::vector<Hooked> g_hooked;
-struct Pending
-{
-    ID3D12CommandList* list;
-    UINT64 v;
-    double t;
-};
-std::mutex g_pendM;
-std::deque<Pending> g_pending;
-std::atomic<int> g_pendCount {0};
-std::atomic<int> g_hookHits {0}, g_hookAsyncHits {0};
-bool g_hookOk = false;
-
-PfnExec OrigFor(ID3D12CommandQueue* q)
-{
-    void** t = *(void***) q;
-    std::lock_guard<std::mutex> lk(g_hookM);
-    for (auto& h : g_hooked)
-        if (h.table == t)
-            return h.orig;
-    return nullptr;
-}
-
-void STDMETHODCALLTYPE HookExec(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* lists)
-{
-    if (g_pendCount.load(std::memory_order_relaxed) > 0 && lists)
-    {
-        Pending hit {};
-        bool found = false;
-        {
-            std::lock_guard<std::mutex> lk(g_pendM);
-            for (auto it = g_pending.begin(); it != g_pending.end() && !found; ++it)
-                for (UINT i = 0; i < n; i++)
-                    if (lists[i] == it->list)
-                    {
-                        hit = *it;
-                        g_pending.erase(it);
-                        g_pendCount--;
-                        found = true;
-                        break;
-                    }
-        }
-        if (found)
-        {
-            // everything this queue was given before FSR's list (FSR's own waits for the game's frame) is done
-            // -> our queue builds the inputs; this queue then waits for the NPU's answer before FSR's list runs
-            if (g.fGame->GetCompletedValue() < hit.v)
-                q->Signal(g.fGame, hit.v);
-            q->Wait(g.fOut, hit.v);
-            g_hookHits++;
-            if (q->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT)
-                g_hookAsyncHits++;
-        }
-    }
-    PfnExec o = OrigFor(q);
-    if (o)
-        o(q, n, lists);
-}
-
-bool HookQueue(ID3D12CommandQueue* q)
-{
-    if (!q)
-        return false;
-    void** t = *(void***) q;
-    {
-        std::lock_guard<std::mutex> lk(g_hookM);
-        for (auto& h : g_hooked)
-            if (h.table == t)
-                return true;
-    }
-    DWORD old;
-    if (!VirtualProtect(&t[10], sizeof(void*), PAGE_EXECUTE_READWRITE, &old))
-        return false;
-    PfnExec orig = (PfnExec) t[10];
-    {
-        std::lock_guard<std::mutex> lk(g_hookM);
-        g_hooked.push_back({ t, orig });
-    }
-    t[10] = (void*) &HookExec;
-    VirtualProtect(&t[10], sizeof(void*), old, &old);
-    char buf[128];
-    snprintf(buf, sizeof(buf), "mode 4: watching ExecuteCommandLists on a %s queue's table",
-             q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT ? "direct" : "compute");
-    Note(buf);
-    return true;
-}
-
 // worker: hands each frame's inputs to the helper and its answer back to the GPU. Always signals fOut, even when the
 // helper is slow or gone, so the game's queue never waits for ever (that frame then falls back to the plain vectors).
 void Worker()
@@ -813,23 +713,7 @@ void Worker()
         bool inOk = WaitForSingleObject(g.inReady[s2], 200) == WAIT_OBJECT_0;
         tIn = NowMs();
         if (!inOk)
-        {
             result = "inputs_not_ready_200ms";
-            // FSR's list never reached a queue we watch: let our queue go on (it waits for fGame), and forget the job
-            {
-                std::lock_guard<std::mutex> lk(g_pendM);
-                for (auto it = g_pending.begin(); it != g_pending.end(); ++it)
-                    if (it->v == v)
-                    {
-                        g_pending.erase(it);
-                        g_pendCount--;
-                        result = "fsr_list_not_seen";
-                        break;
-                    }
-            }
-            if (g.fGame->GetCompletedValue() < v)
-                g.fGame->Signal(v);
-        }
         else if (!NpuAlive())
             result = "helper_gone";
         if (inOk && NpuAlive())
@@ -927,7 +811,6 @@ bool EnsureNpu()
         Hdr()->magic = 0x4755504E;
         Hdr()->version = 1;
     }
-    g_hookOk = HookQueue(g.q);
     g.worker = std::thread(Worker);
     g.worker.detach();
     Note("mode 4 ready: waiting for the NPU helper (run_npugen_npu.bat)");
@@ -1151,26 +1034,7 @@ bool Generate(ID3D12GraphicsCommandList* cl, ID3D12Resource* presentColor, D3D12
         Barrier(il, g.prev, rd, g.prevState);
         if (SUCCEEDED(il->Close()))
         {
-            bool viaHook = g_hookOk;
-            if (viaHook)
-            {
-                HookQueue(gameQueue);   // usually the same table as our own queue's: then nothing to do
-                std::lock_guard<std::mutex> pl(g_pendM);
-                for (auto it = g_pending.begin(); it != g_pending.end();)   // FSR reuses its lists: drop older ones
-                    if (it->list == cl)
-                        it = g_pending.erase(it), g_pendCount--;
-                    else
-                        ++it;
-                g_pending.push_back({ cl, v, NowMs() });
-                g_pendCount++;
-                while (g_pending.size() > 8)   // stale ones (lists FSR dropped)
-                {
-                    g_pending.pop_front();
-                    g_pendCount--;
-                }
-            }
-            else
-                gameQueue->Signal(g.fGame, v);
+            gameQueue->Signal(g.fGame, v);
             g.q->Wait(g.fGame, v);
             ID3D12CommandList* lists[] = { il };
             g.q->ExecuteCommandLists(1, lists);
@@ -1181,8 +1045,7 @@ bool Generate(ID3D12GraphicsCommandList* cl, ID3D12Resource* presentColor, D3D12
                 g.jobs.push_back({ v, s2, frameID, NowMs() });
             }
             g.jcv.notify_one();
-            if (!viaHook)
-                gameQueue->Wait(g.fOut, v);   // first build: the game's queue waits (holds up the game's next frame)
+            gameQueue->Wait(g.fOut, v);   // FSR's list (and our drawing in it) runs after the NPU's answer is in
             submitMs = NowMs() - tw;
             why = "npu_job";
 
@@ -1218,10 +1081,8 @@ bool Generate(ID3D12GraphicsCommandList* cl, ID3D12Resource* presentColor, D3D12
             {
                 g.lastReport = now;
                 char buf[160];
-                snprintf(buf, sizeof(buf), "mode 4: %d frames from the NPU, %d fell back to vectors (NPU %.1f ms); "
-                         "FSR's list caught on its queue %d times (%d on an async queue)%s",
-                         g.ok4.exchange(0), g.miss4.exchange(0), Hdr()->inferMs, g_hookHits.exchange(0),
-                         g_hookAsyncHits.exchange(0), g_hookOk ? "" : " [no hook: the game's queue waits]");
+                snprintf(buf, sizeof(buf), "mode 4: %d frames from the NPU, %d fell back to vectors (NPU %.1f ms)",
+                         g.ok4.exchange(0), g.miss4.exchange(0), Hdr()->inferMs);
                 Note(buf);
             }
         }
